@@ -20,6 +20,10 @@ export type Family = keyof typeof piDefaults;
 export const families = Object.keys(piDefaults) as Family[];
 export const isFamily = (value: string): value is Family => Object.hasOwn(piDefaults, value);
 export const defaultModel = (role: Role, family: Family) => piDefaults[family][roleInfo[role].tier];
+// Upstream prefers the Codex worker/default tier on either OpenAI route when
+// that route's registry offers it. No other dynamic aliases are active here.
+export const preferredModel = (family: Family) =>
+  family === "openai" || family === "openai-codex" ? `${family}/gpt-6.2-sol` : undefined;
 
 export type Override = { model: string; effort: string };
 export const emptyOverride: Override = { model: "", effort: "" };
@@ -62,22 +66,19 @@ export function chooseFamily(coordinatorPiModel: string | null | undefined, cata
   throw new ResolutionError("Cannot determine a single Pi model family. Set an explicit model override for this role in Pstack settings.");
 }
 
-export function getModel(catalog: CatalogModel[], id: string, upstream: boolean): CatalogModel {
-  const matches = catalog.filter((model) => model.id === id);
-  if (!modelPattern.test(id) || matches.length !== 1) {
-    throw new ResolutionError(`${upstream ? "Upstream default" : "Model override"} (${modelPattern.test(id) ? id : "invalid ID"}) is unavailable or ambiguous in this Pi catalog. Choose an available model in Pstack settings.`);
-  }
-  return matches[0];
+export function findModel(catalog: CatalogModel[], model: string) {
+  return catalog.filter((entry) => entry.model === model);
 }
 
 export function effortsFor(model: CatalogModel) {
   return model.reasoningDiscovery === "known"
-    ? model.supportedReasoningEfforts.filter(({ reasoningEffort }) => effortPattern.test(reasoningEffort))
+    ? model.supportedReasoningEfforts.filter(({ reasoningEffort }, index, all) =>
+      effortPattern.test(reasoningEffort) && all.findIndex((entry) => entry.reasoningEffort === reasoningEffort) === index)
     : [];
 }
 
 export function validateEffort(model: CatalogModel, effort: string, session: boolean) {
-  if (!effort) throw new ResolutionError("The coordinator has no known session effort. Set an explicit reasoning override in Pstack settings.");
+  if (!effort) throw new ResolutionError("The coordinator’s active turn has no verified session effort. Set an explicit reasoning override in Pstack settings.");
   if (!effortsFor(model).some(({ reasoningEffort }) => reasoningEffort === effort)) {
     throw new ResolutionError(`${session ? "Session effort" : "Reasoning override"} (${effortPattern.test(effort) ? effort : "invalid ID"}) is not verified for ${model.id}. Choose a supported effort in Pstack settings.`);
   }

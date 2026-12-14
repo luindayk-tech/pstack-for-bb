@@ -1,43 +1,66 @@
 import { cliCommand, defineCli, experimental_PluginRpcRefusal, PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
-import { piCatalog, readyEnvironment } from "./catalog.ts";
+import { activeTurnExecution } from "./active-turn.ts";
+import { piCatalog, readyEnvironment, resolvePiModel } from "./catalog.ts";
 import { contract, environmentIdSchema, overrideSchema } from "./contract.ts";
 import {
-  chooseFamily, defaultModel, emptyOverride, getModel, isEmpty, isFamily, ResolutionError, roles,
+  chooseFamily, emptyOverride, isEmpty, isFamily, ResolutionError, roles,
   validateEffort, type Role,
 } from "./roles.ts";
 
 export default function plugin(bb: BbPluginApi) {
-  const key = (role: Role) => `role-override/v1/${role}`;
-  async function read(role: Role) {
-    const stored = await bb.storage.kv.get<unknown>(key(role));
-    if (stored === undefined) return emptyOverride;
+  const key = (hostId: string, role: Role) => `role-override/v2/${hostId}/${role}`;
+  async function read(hostId: string, role: Role) {
+    const scoped = await bb.storage.kv.get<unknown>(key(hostId, role));
+    // Preserve the previous global intent until the user saves or resets on a
+    // particular machine. An explicit empty host value masks that legacy row.
+    const stored = scoped === undefined ? await bb.storage.kv.get<unknown>(`role-override/v1/${role}`) : scoped;
     const parsed = overrideSchema.safeParse(stored);
-    return parsed.success ? parsed.data : null;
+    return { override: stored === undefined ? emptyOverride : parsed.success ? parsed.data : null,
+      legacy: scoped === undefined && stored !== undefined };
+  }
+
+  function refuse(error: unknown): never {
+    if (error instanceof ResolutionError) {
+      throw new experimental_PluginRpcRefusal({ code: "invalid", message: error.message });
+    }
+    throw new Error("Could not save this override. Try again.");
+  }
+  async function checkScope(environmentId: string, hostId: string, signal: AbortSignal, requireReady: boolean) {
+    const environment = requireReady ? await readyEnvironment(bb.sdk, environmentId, signal)
+      : await bb.sdk.environments.get({ environmentId, signal });
+    if (environment.hostId !== hostId) throw new ResolutionError("The selected environment changed machines. Reload before saving.");
   }
 
   bb.rpc.register(contract, {
-    read: ({ role }) => read(role),
-    async save({ role, override, environmentId, previewFamily }, { experimental_signal: signal }) {
+    read: ({ hostId, role }) => read(hostId, role),
+    async clearEffort({ hostId, role, environmentId }, { experimental_signal: signal }) {
       try {
-        if (isEmpty(override)) {
-          await bb.storage.kv.delete(key(role));
-          return emptyOverride;
-        }
-        if (!environmentId) throw new ResolutionError("Select an environment to validate this override.");
-        const modelId = override.model || (previewFamily && isFamily(previewFamily) ? defaultModel(role, previewFamily) : "");
-        if (!modelId) throw new ResolutionError("Choose a Pi family to preview the upstream model before saving effort.");
-        await readyEnvironment(bb.sdk, environmentId, signal);
-        const catalog = await piCatalog(bb.sdk, environmentId, signal);
-        const model = getModel(catalog, modelId, !override.model);
-        if (override.effort) validateEffort(model, override.effort, false);
+        await checkScope(environmentId, hostId, signal, false);
+        const { override } = await read(hostId, role);
+        if (!override) throw new ResolutionError("Stored override is invalid. Reset the role in Pstack settings.");
+        const cleared = { model: override.model, effort: "" };
         signal.throwIfAborted();
-        await bb.storage.kv.set(key(role), override);
+        await bb.storage.kv.set(key(hostId, role), cleared);
+        return cleared;
+      } catch (error) {
+        refuse(error);
+      }
+    },
+    async save({ hostId, role, override, environmentId, previewFamily }, { experimental_signal: signal }) {
+      try {
+        await checkScope(environmentId, hostId, signal, !isEmpty(override));
+        if (!isEmpty(override)) {
+          const selection = override.model ? { model: override.model }
+            : previewFamily && isFamily(previewFamily) ? { family: previewFamily } : null;
+          if (!selection) throw new ResolutionError("Choose a Pi family to preview the upstream model before saving effort.");
+          const model = await resolvePiModel(bb.sdk, environmentId, role, selection, signal);
+          if (override.effort) validateEffort(model, override.effort, false);
+        }
+        signal.throwIfAborted();
+        await bb.storage.kv.set(key(hostId, role), override);
         return override;
       } catch (error) {
-        if (error instanceof ResolutionError) {
-          throw new experimental_PluginRpcRefusal({ code: "invalid", message: error.message });
-        }
-        throw new Error("Could not save this override. Try again.");
+        refuse(error);
       }
     },
   });
@@ -70,33 +93,33 @@ export default function plugin(bb: BbPluginApi) {
             if (options.role === "review" && environment.id !== thread.environmentId) {
               throw new ResolutionError("Review must use the coordinating thread’s environment after integration.");
             }
-            const catalog = await piCatalog(bb.sdk, environment.id, signal);
-            const override = await read(options.role);
+            const { override } = await read(environment.hostId, options.role);
             if (override === null) throw new ResolutionError("Stored override is invalid. Reset the role in Pstack settings.");
-            const session = !override.model || !override.effort ? await bb.sdk.threads.defaultExecutionOptions({ threadId, signal }) : null;
-            let modelId = override.model;
-            if (!modelId) {
-              if (thread.providerId !== "pi") {
-                modelId = defaultModel(options.role, chooseFamily(null, catalog));
-              } else {
-                const sessionModel = session?.model || undefined;
-                const prefix = sessionModel?.match(/^([^/]+)\//)?.[1];
-                // A bare ID must be interpreted on the coordinator, not on a target
-                // machine that may offer the same ID through different credentials.
-                const sessionCatalog = sessionModel && (!prefix || !isFamily(prefix)) && thread.environmentId
-                  ? thread.environmentId === environment.id ? catalog : await piCatalog(bb.sdk, thread.environmentId, signal)
-                  : [];
-                modelId = defaultModel(options.role, chooseFamily(sessionModel, sessionCatalog));
-              }
+            const inherit = !override.effort || (!override.model && thread.providerId === "pi");
+            const session = inherit && thread.status === "active" ? await activeTurnExecution(bb.sdk.threads, threadId, signal) : null;
+            if (inherit && !session) throw new ResolutionError("No active coordinator turn. Use explicit overrides for settings that would otherwise inherit from it.");
+            let selection: Parameters<typeof resolvePiModel>[3];
+            if (override.model) {
+              selection = { model: override.model };
+            } else if (thread.providerId !== "pi") {
+              selection = { family: chooseFamily(null, await piCatalog(bb.sdk, environment.id, signal, true)) };
+            } else {
+              const sessionModel = session?.model || undefined;
+              const prefix = sessionModel?.match(/^([^/]+)\//)?.[1];
+              // Resolve non-canonical IDs on the coordinator, never on a
+              // worker that might offer the same ID through a different route.
+              const catalog = sessionModel && (!prefix || !isFamily(prefix)) && thread.environmentId
+                ? await piCatalog(bb.sdk, thread.environmentId, signal, true) : [];
+              selection = { family: chooseFamily(sessionModel, catalog) };
             }
-            const model = getModel(catalog, modelId, !override.model);
+            const model = await resolvePiModel(bb.sdk, environment.id, options.role, selection, signal);
             const reasoningLevel = validateEffort(model, override.effort || session?.reasoningLevel || "", !override.effort);
             return {
               exitCode: 0,
               stdout: JSON.stringify({
-                provider: "pi", model: model.id, reasoningLevel,
+                provider: "pi", model: model.model, reasoningLevel,
                 environmentId: environment.id, projectId: environment.projectId, parentThreadId: threadId,
-                args: ["--provider", "pi", "--model", model.id, "--reasoning-level", reasoningLevel],
+                args: ["--provider", "pi", "--model", model.model, "--reasoning-level", reasoningLevel],
               }),
             };
           } catch (error) {

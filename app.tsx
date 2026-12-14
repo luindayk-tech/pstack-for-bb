@@ -1,8 +1,8 @@
 import { useEffect, useRef, useState } from "react";
 import { definePluginApp, useBbContext, useRealtimeConnectionState, useRpc, useSdk } from "@get-bb/plugin-sdk/app";
-import { piCatalog, readyEnvironment } from "./catalog";
+import { piCatalog, readyEnvironment, resolvePiModel } from "./catalog";
 import type { contract } from "./contract";
-import { defaultModel, effortsFor, emptyOverride, families, isEmpty, isFamily, roleInfo, roles,
+import { effortsFor, emptyOverride, families, isEmpty, isFamily, roleInfo, roles,
   type CatalogModel, type Family, type Override, type Role } from "./roles";
 import "./settings.css";
 
@@ -60,11 +60,11 @@ function ModelSettings() {
       !environments.data.length ? "No ready environments in this project." :
       !selected ? "Select a ready environment to load its Pi catalog." :
       !catalog?.data ? "Loading the Pi catalog…" :
-      `Loaded ${catalog.data.length} Pi models. Availability is checked again on the worker’s actual environment before dispatch.`
+      `BB listed ${catalog.data.length} selectable Pi models. The list and model checks may use cached data.`
     );
 
   return <div className="pstack-settings">
-    <p>Overrides apply to feature workers across projects on this BB server. All workers use Pi, including Claude and OpenAI models offered through Pi. This preview does not change where a worker runs.</p>
+    <p>Overrides are saved per execution machine and role, shared across projects on that machine. Select an environment on the worker’s machine to edit its settings. All workers use Pi, including Claude and OpenAI models offered through Pi. This preview does not change where workers run.</p>
     <fieldset>
       <legend>Catalog preview</legend>
       <label>Project
@@ -87,46 +87,53 @@ function ModelSettings() {
           {families.map((id) => <option key={id}>{id}</option>)}
         </select>
       </label>
-      <button type="button" disabled={!connected} onClick={() => setRefresh(refresh + 1)}>Refresh catalog</button>
+      <button type="button" disabled={!connected} onClick={() => setRefresh(refresh + 1)}>Reload from BB</button>
       <p role="status">{previewStatus}</p>
     </fieldset>
-    {roles.map((role) => <RoleSettings key={role} role={role} connected={connected} environmentId={selected?.id}
-      models={catalog?.data} family={family} />)}
-    <p>Other pstack roles are not active in BB. The upstream strongest tier (for example, openai-codex/gpt-6-astra) is not dispatched by this workflow.</p>
+    {selected?.hostId ? roles.map((role) => <RoleSettings key={`${selected.id}:${selected.hostId}:${role}`} role={role}
+      connected={connected} environmentId={selected.id} hostId={selected.hostId} models={catalog?.data} family={family} refresh={refresh} />)
+      : <p>Select an environment with an execution machine to edit Pstack’s feature roles.</p>}
   </div>;
 }
 
-function RoleSettings({ role, connected, environmentId, models, family }: {
-  role: Role; connected: boolean; environmentId?: string; models?: CatalogModel[]; family: Family | "";
+function RoleSettings({ role, connected, environmentId, hostId, models, family, refresh }: {
+  role: Role; connected: boolean; environmentId: string; hostId: string; models?: CatalogModel[]; family: Family | ""; refresh: number;
 }) {
+  const sdk = useSdk();
   const rpc = useRpc<typeof contract>();
   const [reload, setReload] = useState(0);
-  const stored = useLoad(connected ? String(reload) : "", () => rpc.call("read", { role }), "Could not load the saved override.");
+  const stored = useLoad(connected ? String(reload) : "", () => rpc.call("read", { role, hostId }), "Could not load the saved override.");
   const [acknowledged, setAcknowledged] = useState<{ source: typeof stored; value: Override }>();
   const [draft, setDraft] = useState<Override>();
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
-  const saved = acknowledged && acknowledged.source === stored ? acknowledged.value : stored?.data;
+  const savedHere = acknowledged && acknowledged.source === stored;
+  const saved = savedHere ? acknowledged.value : stored?.data?.override;
   const value = draft ?? saved ?? emptyOverride;
-  const upstream = family ? defaultModel(role, family) : "";
-  const effective = value.model || upstream;
-  const available = models?.filter(({ id }) => id === effective) ?? [];
-  const matching = available.length === 1 ? available[0] : undefined;
+  const selection = value.model ? { model: value.model } : family ? { family } : null;
+  const capability = useLoad(connected && selection && saved != null ? `${refresh}:${JSON.stringify(selection)}` : "", async (signal) => {
+    await readyEnvironment(sdk, environmentId, signal);
+    return resolvePiModel(sdk, environmentId, role, selection!, signal);
+  }, "Could not check the model in BB’s Pi catalog.", true);
+  const matching = capability?.data;
   const efforts = matching ? effortsFor(matching) : [];
+  const choices = models?.filter(({ model }, _, all) => all.filter((entry) => entry.model === model).length === 1) ?? [];
   const effortAvailable = !value.effort || efforts.some(({ reasoningEffort }) => reasoningEffort === value.effort);
   const changed = Boolean(draft && saved && (draft.model !== saved.model || draft.effort !== saved.effort));
   const editable = connected && !busy && saved != null;
 
-  async function save(next: Override) {
+  async function save(next: Override | "clear-effort") {
     setBusy(true);
     setNotice("");
     setError("");
     try {
-      const result = await rpc.call("save", { role, override: next, ...(environmentId ? { environmentId } : {}), ...(family ? { previewFamily: family } : {}) });
+      const scope = { role, hostId, environmentId };
+      const result = next === "clear-effort" ? await rpc.call("clearEffort", scope)
+        : await rpc.call("save", { ...scope, override: next, ...(family ? { previewFamily: family } : {}) });
       setAcknowledged({ source: stored, value: result });
       setDraft(undefined);
-      setNotice(isEmpty(result) ? "Override reset." : "Override saved. It will be validated again at dispatch.");
+      setNotice(isEmpty(result) ? "Overrides reset on this machine." : "Override saved on this machine. The exact model and effort will be checked again at dispatch.");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not save this override. Try again.");
     } finally {
@@ -138,16 +145,16 @@ function RoleSettings({ role, connected, environmentId, models, family }: {
   const label = roleInfo[role].label;
   return <fieldset aria-busy={busy}>
     <legend>{label}</legend>
-    <p>Upstream model: {upstream || `${roleInfo[role].tier} tier (family resolved at dispatch)`}. Upstream effort: session (the coordinator’s BB reasoning level, validated at dispatch).</p>
+    <p>Upstream model: {roleInfo[role].tier} tier (family resolved at dispatch){!value.model && matching ? ` · preview: ${matching.model}` : ""}. Upstream effort: the coordinator’s active-turn reasoning level as recorded by BB.</p>
+    {!savedHere && stored?.data?.legacy && <p>Using a legacy server-wide override. Save or reset to replace it on this machine only.</p>}
     {connected && !stored && <p role="status">Loading saved override…</p>}
     {stored?.error && <><p role="alert">{stored.error}</p><button type="button" onClick={() => setReload(reload + 1)}>Retry loading {label.toLowerCase()}</button></>}
     {saved === null && <p role="alert">Invalid saved override. Reset this role before dispatch.</p>}
     <label>Model override
-      <select value={value.model} disabled={!editable || !models} onChange={(event) => edit({ ...value, model: event.target.value })}>
+      <select value={value.model} disabled={!editable || (!models && !value.model)} onChange={(event) => edit({ ...value, model: event.target.value })}>
         <option value="">Use upstream model</option>
-        {value.model && !matching && <option value={value.model} disabled>{value.model} ({models ? "unavailable" : "not verified"})</option>}
-        {models?.filter(({ id }, _, all) => all.filter((model) => model.id === id).length === 1)
-          .map(({ id, displayName }) => <option key={id} value={id}>{displayName} · {id}</option>)}
+        {value.model && !choices.some(({ model }) => model === value.model) && <option value={value.model} disabled>{value.model} ({matching ? "exact selection" : "not verified"})</option>}
+        {choices.map(({ model, displayName }) => <option key={model} value={model}>{displayName} · {model}</option>)}
       </select>
     </label>
     <label>Reasoning effort override
@@ -157,12 +164,13 @@ function RoleSettings({ role, connected, environmentId, models, family }: {
         {efforts.map(({ reasoningEffort, label }) => <option key={reasoningEffort} value={reasoningEffort}>{label ?? reasoningEffort}</option>)}
       </select>
     </label>
-    {models && effective && !matching && <p role="status">{value.model ? "The selected override" : "The upstream default"} is unavailable in this Pi catalog. No model will be substituted.</p>}
+    {capability?.error && <p role="status">{capability.error}</p>}
     {matching && !efforts.length && <p role="status">This catalog does not verify any reasoning levels for the selected model.</p>}
     {matching && !effortAvailable && <p role="status">Choose a supported effort or clear the effort override before saving.</p>}
     <div className="pstack-actions">
       <button type="button" disabled={!editable || !changed || (!isEmpty(value) && (!matching || !effortAvailable))} onClick={() => void save(value)}>Save {label.toLowerCase()}</button>
-      <button type="button" disabled={!connected || busy || saved === undefined || Boolean(saved && isEmpty(saved) && !changed)} onClick={() => void save(emptyOverride)}>Reset {label.toLowerCase()}</button>
+      <button type="button" disabled={!editable || !saved?.effort} onClick={() => void save("clear-effort")}>Clear saved effort</button>
+      <button type="button" disabled={!connected || busy || saved === undefined || Boolean(saved && isEmpty(saved) && !changed && !stored?.data?.legacy)} onClick={() => void save(emptyOverride)}>Reset {label.toLowerCase()}</button>
     </div>
     {notice && <p role="status">{notice}</p>}
     {error && <p role="alert">{error}</p>}
