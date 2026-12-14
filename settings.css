@@ -1,47 +1,10 @@
-.pstack-settings {
-  display: grid;
-  gap: 1rem;
-}
-.pstack-settings fieldset {
-  display: grid;
-  gap: .75rem;
-  min-width: 0;
-  padding: .75rem;
-  border: 1px solid var(--border, currentColor);
-  border-radius: .5rem;
-}
-.pstack-settings legend {
-  padding: 0 .35rem;
-  font-weight: 600;
-}
-.pstack-settings label {
-  display: grid;
-  gap: .25rem;
-}
-.pstack-settings select, .pstack-settings button {
-  max-width: 100%;
-  color: inherit;
-  background: var(--background, Canvas);
-  border: 1px solid var(--border, currentColor);
-  border-radius: .35rem;
-  padding: .35rem .5rem;
-  text-align: start;
-}
-.pstack-settings button {
-  justify-self: start;
-}
-.pstack-settings :is(button, select):focus-visible {
-  outline: 2px solid currentColor;
-  outline-offset: 2px;
-}
-.pstack-settings :disabled {
-  opacity: .65;
-}
-.pstack-settings [role="alert"] {
-  font-weight: 600;
-}
-.pstack-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: .5rem;
-}
+.pstack-settings { display: grid; gap: .75rem; }
+.pstack-head, .pstack-row { display: grid; grid-template-columns: minmax(9rem, 1fr) minmax(16rem, 1.3fr) minmax(9rem, 1fr); gap: 1rem; border-bottom: 1px solid var(--border, #bbb); padding: .65rem 0; align-items: start; }
+.pstack-row small { display: block; opacity: .7; }
+.pstack-custom { display: grid; gap: .35rem; }
+.pstack-entry, .pstack-actions { display: flex; flex-wrap: wrap; gap: .3rem; }
+.pstack-entry input { min-width: 8rem; flex: 1; }
+.pstack-settings :is(input, select, button) { color: inherit; background: var(--background, Canvas); border: 1px solid var(--border, #aaa); border-radius: .3rem; padding: .3rem; max-width: 100%; }
+.pstack-settings button { justify-self: start; }
+.pstack-settings :disabled { opacity: .6; }
+@media (max-width: 700px) { .pstack-head { display: none; } .pstack-row { grid-template-columns: 1fr; gap: .5rem; } }

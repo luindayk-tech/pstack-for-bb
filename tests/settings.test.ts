@@ -71,11 +71,11 @@ function fixture(t: TestContext) {
       host = await host.harness.lifecycle.reload(plugin);
       stub(host.harness);
     },
-    read: (role = "implementation", hostIdArg = hostId) => host.harness.behavior.callRpc("read", { role, hostId: hostIdArg }),
-    save: (model: string, effort: string, role = "implementation", previewFamily?: string, hostIdArg = hostId) => host.harness.behavior.callRpc("save", {
-      role, override: { model, effort }, hostId: hostIdArg, environmentId: role === "review" ? parent : worker, previewFamily,
+    read: (role = "implementation") => host.harness.behavior.callRpc("read", { profile: role === "review" ? "swarm" : "feature" }),
+    save: (model: string, effort: string, role = "implementation") => host.harness.behavior.callRpc("save", {
+      profile: role === "review" ? "swarm" : "feature", overrides: model || effort ? [{ model, effort }] : [],
     }),
-    clear: () => host.harness.behavior.callRpc("clearEffort", { role: "implementation", hostId, environmentId: worker }),
+    clear: () => host.harness.behavior.callRpc("save", { profile: "feature", overrides: [{ model: claude, effort: "" }] }),
     resolve: (role = "implementation", env = role === "review" ? parent : worker, context = ctx) =>
       host.harness.behavior.runCli(["resolve", "--role", role, "--environment", env, "--json"], context),
   };
@@ -187,43 +187,34 @@ test("validates exact selected-only values and rejects stale picker entries, amb
   assert.equal(args(await f.resolve()).reasoningLevel, "high");
 });
 
-test("settings persist per machine and role, preserve legacy intent and clear effort without validating a retained model", async (t) => {
+test("global settings follow a profile across machines and survive reload", async (t) => {
   const f = fixture(t);
-  await f.bb.storage.kv.set("role-override/v1/implementation", { model: claude, effort: "high" });
-  assert.deepEqual(await f.read(), saved(claude, "high", true));
-  assert.deepEqual(await f.read("implementation", otherHost), saved(claude, "high", true));
-  f.state.targetHost = otherHost;
-  await assert.rejects(() => f.save(sol, "medium"), /changed machines/);
-  await f.save(sol, "medium", "implementation", undefined, otherHost);
-  await f.save("", "medium", "review", "openai-codex");
+  await f.save(claude, "high");
   await f.reload();
-  assert.equal(args(await f.resolve()).model, sol);
-  f.state.targetHost = hostId;
+  assert.deepEqual(await f.read(), [{ model: claude, effort: "high" }]);
+  f.state.targetHost = otherHost;
   assert.equal(args(await f.resolve()).model, claude);
-  f.state.connected = false;
-  const calls = f.inspection.sdk.callsTo("providers.models").length;
-  assert.deepEqual(await f.clear(), { model: claude, effort: "" });
-  assert.deepEqual(await f.read(), saved(claude, ""));
+  await f.save(sol, "medium", "review");
+  assert.equal(args(await f.resolve("review")).model, sol);
+  assert.equal(args(await f.resolve()).model, claude);
   await f.save("", "");
-  assert.equal(f.inspection.sdk.callsTo("providers.models").length, calls);
-  assert.deepEqual(await f.read(), saved("", ""));
-  assert.deepEqual(await f.read("implementation", otherHost), saved(sol, "medium"));
-  assert.deepEqual(await f.read("review"), saved("", "medium"));
-  f.state.connected = true;
-  assert.equal(args(await f.resolve()).model, sol); // reset masks the legacy row
+  assert.deepEqual(await f.read(), []);
 });
 
-test("RPC refuses other providers, invented models, incompatible effort and inactive roles", async (t) => {
+test("panel lists persist and invalid values are rejected", async (t) => {
   const f = fixture(t);
-  await assert.rejects(() => f.behavior.callRpc("save", {
-    role: "review", override: { model: claude, effort: "high", provider: "claude-code" }, hostId, environmentId: parent,
-  }));
-  await assert.rejects(() => f.save("not/a-model", "medium"), /unavailable/);
-  await assert.rejects(() => f.save(claude, "max"), /not verified/);
-  await assert.rejects(() => f.save("", "medium"), /preview the upstream model/);
-  await assert.rejects(() => f.save(claude, "high", "strongest"));
-  await f.bb.storage.kv.set(`role-override/v2/${hostId}/implementation`, { model: "--provider", effort: "" });
-  assert.deepEqual(await f.read(), { override: null, legacy: false });
+  const overrides = [{ model: claude, effort: "high" }, { model: sol, effort: "medium" }];
+  await f.behavior.callRpc("save", { profile: "arena", overrides });
+  await f.reload();
+  assert.deepEqual(await f.behavior.callRpc("read", { profile: "arena" }), overrides);
+  await assert.rejects(() => f.behavior.callRpc("save", { profile: "feature", overrides }));
+  await assert.rejects(() => f.behavior.callRpc("save", { profile: "feature", overrides: [{ model: "--provider", effort: "" }] }));
+  await f.save("not/a-model", "medium");
+  failure(await f.resolve(), /unavailable/);
+  await f.save(claude, "max");
+  failure(await f.resolve(), /not verified/);
+  await f.bb.storage.kv.set("profile-override/v3/feature", [{ model: "--provider", effort: "" }]);
+  assert.equal(await f.read(), null);
   failure(await f.resolve(), /Stored override is invalid/);
 });
 
