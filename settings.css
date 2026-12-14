@@ -8,3 +8,5 @@
 .pstack-settings button { justify-self: start; }
 .pstack-settings :disabled { opacity: .6; }
 @media (max-width: 700px) { .pstack-head { display: none; } .pstack-row { grid-template-columns: 1fr; gap: .5rem; } }
+
+.pstack-session { display: inline-flex; align-items: center; gap: .25rem; font-size: .8rem; }
