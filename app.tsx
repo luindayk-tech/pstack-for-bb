@@ -132,7 +132,8 @@ function RoleSettings({ role, connected, environmentId, hostId, models, family, 
       const result = next === "clear-effort" ? await rpc.call("clearEffort", scope)
         : await rpc.call("save", { ...scope, override: next, ...(family ? { previewFamily: family } : {}) });
       setAcknowledged({ source: stored, value: result });
-      setDraft(undefined);
+      setDraft((current) => next === "clear-effort" && current && current.model !== result.model
+        ? { ...current, effort: "" } : undefined);
       setNotice(isEmpty(result) ? "Overrides reset on this machine." : "Override saved on this machine. The exact model and effort will be checked again at dispatch.");
     } catch (reason) {
       setError(reason instanceof Error ? reason.message : "Could not save this override. Try again.");
@@ -156,6 +157,11 @@ function RoleSettings({ role, connected, environmentId, hostId, models, family, 
         {value.model && !choices.some(({ model }) => model === value.model) && <option value={value.model} disabled>{value.model} ({matching ? "exact selection" : "not verified"})</option>}
         {choices.map(({ model, displayName }) => <option key={model} value={model}>{displayName} · {model}</option>)}
       </select>
+    </label>
+    <label>Exact Pi model ID (optional)
+      <input type="text" value={value.model} disabled={!editable} autoComplete="off"
+        onChange={(event) => edit({ ...value, model: event.target.value })}
+        placeholder="Leave empty to use upstream model" />
     </label>
     <label>Reasoning effort override
       <select value={value.effort} disabled={!editable || !matching} onChange={(event) => edit({ ...value, effort: event.target.value })}>
